@@ -541,6 +541,8 @@ pub struct FlatStorage {
     identity: Mutex<Option<[u8; 32]>>,
     /// The domain key the identity-scope values seal under ([`derive_domain_key`], or the key the identity holder minted): None until the app sets it, and then every write goes under it and every read tries it first (see `open_identity_value`).
     domain_key: Mutex<Option<[u8; 32]>>,
+    /// Domain keys this vault sealed under before the current one (a salt that moved from the device scope into the chip, 2026-12-02): reads try them after the current key, and [`convert_to_domain_keys`](Self::convert_to_domain_keys) re-seals what they open. Gone with the process; a later launch with no prior finds everything under the current key.
+    prior_domain_keys: Mutex<Vec<[u8; 32]>>,
     /// The 32-byte secret the vault is bound to — mixed into both the vault filename and every per-key encryption key. `tohu::device::device_secret()` locks the vault to this machine; any portable secret (passphrase-derived, identity key) makes a vault that opens on any machine holding that secret.
     secret: [u8; 32],
     /// The librarian's mailbox.
@@ -725,12 +727,32 @@ impl FlatStorage {
         self.domain_key.lock().ok().and_then(|g| *g)
     }
 
+    /// A domain key this vault's values may still be sealed under from before the current one: reads fall back to it and the conversion re-seals from it. The current key is never a prior; a key given twice is kept once.
+    pub fn set_prior_domain_key(&self, key: [u8; 32]) -> Result<(), StorageError> {
+        if self.domain_key() == Some(key) {
+            return Ok(());
+        }
+        let mut g = self
+            .prior_domain_keys
+            .lock()
+            .map_err(|_| StorageError::Vault("prior domain keys lock poisoned".to_string()))?;
+        if !g.contains(&key) {
+            g.push(key);
+        }
+        Ok(())
+    }
+
+    fn prior_domain_keys(&self) -> Vec<[u8; 32]> {
+        self.prior_domain_keys.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
     /// THE DOMAIN-KEY CONVERSION (owner 2026-12-01, one dated pass): every identity-scope value still sealed under the v0 key is opened and sealed again under the domain key, in place at the same address, each value as one atomic librarian op ([`VaultOp::Transform`]) so a write racing the pass is never overwritten with what the pass read earlier.
     /// Values already under the domain key, device-scope values, and values no key opens are counted and left. Idempotent: run again it re-seals nothing. Err without a domain key or an identity.
     /// Posted in windows so the host librarian group-commits them; the caller runs it off any thread that paints, since a vault of attachments takes a while.
     pub fn convert_to_domain_keys(&self) -> Result<Converted, StorageError> {
         let dk = self.domain_key().ok_or_else(|| StorageError::Crypto("domain-key conversion: no domain key set".to_string()))?;
         let identity = self.identity().ok_or_else(|| StorageError::Crypto("domain-key conversion: identity not set".to_string()))?;
+        let priors = Arc::new(self.prior_domain_keys());
         let counts = Arc::new(Mutex::new(Converted::default()));
         const WINDOW: usize = 1 << 6;
         let addrs = self.live_addrs()?;
@@ -739,6 +761,7 @@ impl FlatStorage {
             for addr in window {
                 let (app_id, secret, encrypt, addr) = (self.app_id.clone(), self.secret, self.encrypt, *addr);
                 let counts = counts.clone();
+                let priors = priors.clone();
                 let f: Box<dyn FnOnce(Option<Vec<u8>>) -> Option<Vec<u8>> + Send> = Box::new(move |stored| {
                     let stored = stored?;
                     let mut c = counts.lock().ok()?;
@@ -757,8 +780,10 @@ impl FlatStorage {
                         c.device += 1;
                         return None;
                     }
+                    // A prior domain key (the salt moved into the chip) before the v0 key: whichever opens the value, it is re-sealed under the current key.
+                    let under_prior = priors.iter().find_map(|p| decrypt_bytes(&stored, &derive_domain_addr_key(&app_id, p, &addr, &secret)).ok());
                     let v0 = derive_addr_key(&app_id, &addr, &identity, &secret);
-                    let Ok(plain) = decrypt_bytes(&stored, &v0) else {
+                    let Some(plain) = under_prior.or_else(|| decrypt_bytes(&stored, &v0).ok()) else {
                         c.unopened += 1;
                         return None;
                     };
@@ -808,6 +833,7 @@ impl FlatStorage {
             app_id: app.id.to_string(),
             identity: Mutex::new(identity),
             domain_key: Mutex::new(None),
+            prior_domain_keys: Mutex::new(Vec::new()),
             secret,
             ops: Mutex::new(tx),
             librarian: Mutex::new(Some(librarian)),
@@ -873,6 +899,7 @@ impl FlatStorage {
             app_id: app.id.to_string(),
             identity: Mutex::new(identity),
             domain_key: Mutex::new(None),
+            prior_domain_keys: Mutex::new(Vec::new()),
             secret,
             ops: Mutex::new(tx),
             librarian: Mutex::new(Some(librarian)),
@@ -1502,6 +1529,11 @@ impl FlatStorage {
             if let Ok(plain) = decrypt_bytes(stored, &derive_domain_addr_key(&self.app_id, &dk, addr, &self.secret)) {
                 return Ok(plain);
             }
+            for prior in self.prior_domain_keys() {
+                if let Ok(plain) = decrypt_bytes(stored, &derive_domain_addr_key(&self.app_id, &prior, addr, &self.secret)) {
+                    return Ok(plain);
+                }
+            }
         }
         decrypt_bytes(stored, &derive_addr_key(&self.app_id, addr, &identity, &self.secret)).map_err(StorageError::Crypto)
     }
@@ -1816,6 +1848,32 @@ mod tests {
         assert_eq!(store.read_device("dev/one").unwrap().as_deref(), Some(&b"device scope"[..]));
         assert_eq!(store.convert_to_domain_keys().unwrap(), Converted { resealed: 0, already: 2, device: 1, unopened: 0 });
         assert!(store.set_domain_key([1; 32]).is_err());
+    }
+
+    /// The salt moves (device scope to chip, 2026-12-02): a value sealed under the earlier domain key still opens once that key is a prior, and the pass re-seals it under the current one.
+    #[test]
+    fn prior_domain_key_opens_and_converts() {
+        isolate();
+        let seed = [0x3Du8; 32];
+        let secret = [6u8; 32];
+        let old = derive_domain_key(APP.id, &[0x44; 32], &[0x55; 32]);
+        let new = derive_domain_key(APP.id, &[0x44; 32], &[0x66; 32]);
+        let a;
+        {
+            let store = FlatStorage::new(APP, seed, secret).unwrap();
+            store.set_domain_key(old).unwrap();
+            a = store.entry_addr("row/a");
+            store.write_addr(&a, b"under the old salt").unwrap();
+        }
+        let store = FlatStorage::new(APP, seed, secret).unwrap();
+        store.set_domain_key(new).unwrap();
+        assert!(store.read_addr(&a).is_err(), "the old salt's value must not open under the new key alone");
+        store.set_prior_domain_key(old).unwrap();
+        assert_eq!(store.read_addr(&a).unwrap().as_deref(), Some(&b"under the old salt"[..]));
+        assert_eq!(store.convert_to_domain_keys().unwrap(), Converted { resealed: 1, already: 0, device: 0, unopened: 0 });
+        let stored = store.read_stored(&a).unwrap().unwrap();
+        assert!(decrypt_bytes(&stored, &derive_domain_addr_key(APP.id, &new, &a, &secret)).is_ok());
+        assert!(decrypt_bytes(&stored, &derive_domain_addr_key(APP.id, &old, &a, &secret)).is_err());
     }
 
     /// The batch API: mixed puts+deletes land in order thru one librarian post, read back correctly (thru the cache AND cold from disk), and entry_addr matches the string-key derivation so batched string ops hit the same rows as write/read.
