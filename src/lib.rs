@@ -116,6 +116,19 @@ pub fn derive_addr_key(app_id: &str, addr: &[u8; 32], vault_seed: &[u8; 32], sec
     blake3::derive_key(&format!("{}.storage.encryption.v0", app_id), &context)
 }
 
+/// The DOMAIN KEY of one domain under one identity on one device (photon docs/global-vault.md "Per-domain separation", owner 2026-12-01): the one derivation every holder shares, so a key the identity holder mints (ferros's identity service, the tohu session) and a key an app derives itself are byte-identical.
+/// `domain` is the domain's tag (an app id for an app's own domain), `root` the identity's key root (the memory-hard stretch of the identity seed, CSTV-02), `salt` the device's vault salt (chip-held where a chip exists, the vault's device scope otherwise; destroying it is the shred).
+pub fn derive_domain_key(domain: &str, root: &[u8; 32], salt: &[u8; 32]) -> [u8; 32] {
+    let context = [root.as_slice(), salt.as_slice()].concat();
+    blake3::derive_key(&format!("{}.storage.domain.v1", domain), &context)
+}
+
+/// The per-address AEAD key under a domain key, the v1 value key: the domain key is opaque here, so a caller handed it by the identity holder and one that derived it are the same caller.
+pub fn derive_domain_addr_key(app_id: &str, domain_key: &[u8; 32], addr: &[u8; 32], secret: &[u8; 32]) -> [u8; 32] {
+    let context = [domain_key.as_slice(), addr.as_slice(), secret.as_slice()].concat();
+    blake3::derive_key(&format!("{}.storage.encryption.v1", app_id), &context)
+}
+
 /// Decrypt a blob produced by [`encrypt_bytes`]: XChaCha20-Poly1305, [nonce:24][ct+tag]. The pre-2026-08-18 12-byte-nonce ChaCha reader was dropped 2026-10-17 (Nick: "Ditch the old!") - a value still in that form fails like any undecryptable entry, and the fleet copy replaces it.
 pub fn decrypt_bytes(blob: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
     // WHY/PROOF: the blob is read back from the vault file and may be any length — under 24 bytes split_at would panic, and under 40 there is no room for a nonce and a tag.
@@ -160,6 +173,12 @@ enum VaultOp {
     Degraded {
         reply: std::sync::mpsc::Sender<bool>,
     },
+    /// Re-seal one value in place, atomic against every other op: the librarian reads the stored bytes as a Get queued here would, hands them to `f`, and puts what comes back (`None` leaves the value as it is). The domain-key conversion's op ([`FlatStorage::convert_to_domain_keys`]): a write racing it never lands under bytes the conversion read earlier.
+    Transform {
+        addr: [u8; 32],
+        f: Box<dyn FnOnce(Option<Vec<u8>>) -> Option<Vec<u8>> + Send>,
+        reply: std::sync::mpsc::Sender<Result<(), String>>,
+    },
     /// Every live entry address — the migration enumeration (see [`FlatStorage::live_addrs`]).
     Keys {
         reply: std::sync::mpsc::Sender<Result<Vec<[u8; 32]>, String>>,
@@ -168,6 +187,15 @@ enum VaultOp {
     Stats {
         reply: std::sync::mpsc::Sender<manifestus::VaultStats>,
     },
+}
+
+/// What [`FlatStorage::convert_to_domain_keys`] did: values re-sealed under the domain key, values already under it, device-scope values left alone, values no key opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Converted {
+    pub resealed: usize,
+    pub already: usize,
+    pub device: usize,
+    pub unopened: usize,
 }
 
 /// What the librarian needs to reopen its vault with the pruning repair open, when a lazy open's walk refuses (see [`FlatStorage::open`]).
@@ -340,6 +368,27 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
                     batch.extend(items);
                     replies.push(reply);
                 }
+                VaultOp::Transform { addr, f, reply } => {
+                    // The value as a Get queued here would see it: a mutation gathered ahead of it first.
+                    let current = match batch.iter().rev().find(|(a, _)| *a == addr) {
+                        Some((_, pending)) => Ok(pending.clone()),
+                        None => vault!().get(&addr).map_err(|e| e.to_string()),
+                    };
+                    match current {
+                        Ok(current) => match f(current) {
+                            Some(stored) => {
+                                batch.push((addr, Some(stored)));
+                                replies.push(reply);
+                            }
+                            None => {
+                                let _ = reply.send(Ok(()));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
+                }
             }
         }
         if !batch.is_empty() {
@@ -490,6 +539,8 @@ pub struct FlatStorage {
     app_id: String,
     /// The IDENTITY seed, when one exists. Per-identity vaults (`new`) carry it from construction; a device-first vault (open_device*) starts None and gains it via [`set_identity`](Self::set_identity) at attest — Nick's key model 2026-08-20: entries are keyed hash(thing|device) pre-attest and hash(thing|device|person) after.
     identity: Mutex<Option<[u8; 32]>>,
+    /// The domain key the identity-scope values seal under ([`derive_domain_key`], or the key the identity holder minted): None until the app sets it, and then every write goes under it and every read tries it first (see `open_identity_value`).
+    domain_key: Mutex<Option<[u8; 32]>>,
     /// The 32-byte secret the vault is bound to — mixed into both the vault filename and every per-key encryption key. `tohu::device::device_secret()` locks the vault to this machine; any portable secret (passphrase-derived, identity key) makes a vault that opens on any machine holding that secret.
     secret: [u8; 32],
     /// The librarian's mailbox.
@@ -654,6 +705,96 @@ impl FlatStorage {
         self.identity.lock().ok().and_then(|g| *g)
     }
 
+    /// Install the domain key the identity-scope values seal under from now on ([`derive_domain_key`], or the key the identity holder minted): writes go under it at once, reads try it first and fall back to the v0 key until [`convert_to_domain_keys`](Self::convert_to_domain_keys) has re-sealed the vault. Idempotent; a different key than the one set is refused.
+    pub fn set_domain_key(&self, key: [u8; 32]) -> Result<(), StorageError> {
+        let mut g = self
+            .domain_key
+            .lock()
+            .map_err(|_| StorageError::Vault("domain key lock poisoned".to_string()))?;
+        match *g {
+            Some(existing) if existing != key => Err(StorageError::Crypto("vault already sealing under a different domain key".to_string())),
+            _ => {
+                *g = Some(key);
+                Ok(())
+            }
+        }
+    }
+
+    /// The domain key the identity-scope values seal under, once set.
+    pub fn domain_key(&self) -> Option<[u8; 32]> {
+        self.domain_key.lock().ok().and_then(|g| *g)
+    }
+
+    /// THE DOMAIN-KEY CONVERSION (owner 2026-12-01, one dated pass): every identity-scope value still sealed under the v0 key is opened and sealed again under the domain key, in place at the same address, each value as one atomic librarian op ([`VaultOp::Transform`]) so a write racing the pass is never overwritten with what the pass read earlier.
+    /// Values already under the domain key, device-scope values, and values no key opens are counted and left. Idempotent: run again it re-seals nothing. Err without a domain key or an identity.
+    /// Posted in windows so the host librarian group-commits them; the caller runs it off any thread that paints, since a vault of attachments takes a while.
+    pub fn convert_to_domain_keys(&self) -> Result<Converted, StorageError> {
+        let dk = self.domain_key().ok_or_else(|| StorageError::Crypto("domain-key conversion: no domain key set".to_string()))?;
+        let identity = self.identity().ok_or_else(|| StorageError::Crypto("domain-key conversion: identity not set".to_string()))?;
+        let counts = Arc::new(Mutex::new(Converted::default()));
+        const WINDOW: usize = 1 << 6;
+        let addrs = self.live_addrs()?;
+        for window in addrs.chunks(WINDOW) {
+            let mut waits = Vec::with_capacity(window.len());
+            for addr in window {
+                let (app_id, secret, encrypt, addr) = (self.app_id.clone(), self.secret, self.encrypt, *addr);
+                let counts = counts.clone();
+                let f: Box<dyn FnOnce(Option<Vec<u8>>) -> Option<Vec<u8>> + Send> = Box::new(move |stored| {
+                    let stored = stored?;
+                    let mut c = counts.lock().ok()?;
+                    if !encrypt {
+                        c.already += 1;
+                        return None;
+                    }
+                    let v1 = derive_domain_addr_key(&app_id, &dk, &addr, &secret);
+                    if decrypt_bytes(&stored, &v1).is_ok() {
+                        c.already += 1;
+                        return None;
+                    }
+                    let device_ctx = [addr.as_slice(), secret.as_slice()].concat();
+                    let device_key = blake3::derive_key(&format!("{}.storage.encryption.device.v1", app_id), &device_ctx);
+                    if decrypt_bytes(&stored, &device_key).is_ok() {
+                        c.device += 1;
+                        return None;
+                    }
+                    let v0 = derive_addr_key(&app_id, &addr, &identity, &secret);
+                    let Ok(plain) = decrypt_bytes(&stored, &v0) else {
+                        c.unopened += 1;
+                        return None;
+                    };
+                    match encrypt_bytes(&plain, &v1) {
+                        Ok(resealed) => {
+                            c.resealed += 1;
+                            Some(resealed)
+                        }
+                        Err(_) => {
+                            c.unopened += 1;
+                            None
+                        }
+                    }
+                });
+                let (reply, reply_rx) = std::sync::mpsc::channel();
+                self.send_op(VaultOp::Transform { addr, f, reply })?;
+                if let Ok(mut c) = self.read_cache.lock() {
+                    c.remove(&addr);
+                }
+                waits.push((addr, reply_rx));
+            }
+            for (addr, reply_rx) in waits {
+                let verdict = reply_rx
+                    .recv()
+                    .map_err(|_| StorageError::Vault("vault thread gone".to_string()))
+                    .and_then(|r| r.map_err(StorageError::Vault));
+                if let Ok(mut c) = self.read_cache.lock() {
+                    c.remove(&addr);
+                }
+                verdict?;
+            }
+        }
+        let out = *counts.lock().map_err(|_| StorageError::Vault("conversion counts lock poisoned".to_string()))?;
+        Ok(out)
+    }
+
     /// On ferros: this process's vault scope, through the kernel (`ferros.rs`), entries by the addresses kete derives; `filename`, which tells one vault from another on a host, is not needed — the identity and device derivations never meet.
     #[cfg(target_os = "ferros")]
     fn open(app: App, _filename: String, identity: Option<[u8; 32]>, secret: [u8; 32], encrypt: bool) -> Result<Self, StorageError> {
@@ -666,6 +807,7 @@ impl FlatStorage {
         Ok(Self {
             app_id: app.id.to_string(),
             identity: Mutex::new(identity),
+            domain_key: Mutex::new(None),
             secret,
             ops: Mutex::new(tx),
             librarian: Mutex::new(Some(librarian)),
@@ -730,6 +872,7 @@ impl FlatStorage {
         Ok(Self {
             app_id: app.id.to_string(),
             identity: Mutex::new(identity),
+            domain_key: Mutex::new(None),
             secret,
             ops: Mutex::new(tx),
             librarian: Mutex::new(Some(librarian)),
@@ -992,9 +1135,7 @@ impl FlatStorage {
         if !self.encrypt {
             return Ok(Some(stored));
         }
-        let plaintext =
-            decrypt_bytes(&stored, &self.derive_enc_key_for_addr(addr)?).map_err(StorageError::Crypto)?;
-        Ok(Some(plaintext))
+        Ok(Some(self.open_identity_value(addr, &stored)?))
     }
 
     /// Read MANY 32-byte vault **addresses** at once: one answer per address, in the order given, each exactly what [`read_addr`](Self::read_addr) returns for it (`None` when absent).
@@ -1006,19 +1147,14 @@ impl FlatStorage {
         if !self.encrypt {
             return Ok(stored);
         }
-        // The identity once for the pass: a value present without one fails as read_addr's would, an absent one needs none.
-        let identity = self.identity();
+        // A value present without an identity fails as read_addr's would, an absent one needs none.
         let mut out = Vec::with_capacity(stored.len());
         for (addr, stored) in addrs.iter().zip(stored) {
             let Some(stored) = stored else {
                 out.push(None);
                 continue;
             };
-            let identity = identity.ok_or_else(|| {
-                StorageError::Crypto("identity not set — pre-attest entries use the *_device methods".to_string())
-            })?;
-            let key = derive_addr_key(&self.app_id, addr, &identity, &self.secret);
-            out.push(Some(decrypt_bytes(&stored, &key).map_err(StorageError::Crypto)?));
+            out.push(Some(self.open_identity_value(addr, &stored)?));
         }
         Ok(out)
     }
@@ -1277,6 +1413,10 @@ impl FlatStorage {
         if self.encrypt != new.encrypt {
             return Err(StorageError::Crypto("re-home: one vault is sealed and the other is not".to_string()));
         }
+        // The new vault seals under the same domain key as this one, so the values it receives open there as they did here.
+        if let (Some(dk), None) = (self.domain_key(), new.domain_key()) {
+            new.set_domain_key(dk)?;
+        }
         // One librarian batch per this many sealed bytes: a vault of attachments re-homes as a run of bounded commits, never one commit the size of the vault.
         const BATCH_BYTES: usize = 1 << 24;
         let mut out = Rehomed::default();
@@ -1293,10 +1433,7 @@ impl FlatStorage {
                 out.device += 1;
                 encrypt_bytes(&plain, &new.derive_device_enc_key_for_addr(&addr)).map_err(StorageError::Crypto)?
             } else {
-                let opened = self
-                    .derive_enc_key_for_addr(&addr)
-                    .ok()
-                    .and_then(|k| decrypt_bytes(&stored, &k).ok());
+                let opened = self.open_identity_value(&addr, &stored).ok();
                 match opened {
                     Some(plain) => {
                         out.identity += 1;
@@ -1344,12 +1481,29 @@ impl FlatStorage {
 
     // ======================================================================== Internal key derivation ================================================
 
-    /// Per-address AEAD key, IDENTITY scope: hash(thing|person|device). Errors when no identity is set (pre-attest): identity-scope data cannot exist before an identity does.
+    /// Per-address AEAD key, IDENTITY scope, for a WRITE: under the domain key when one is set, else the v0 key hash(thing|person|device). Errors when no identity is set (pre-attest): identity-scope data cannot exist before an identity does.
     fn derive_enc_key_for_addr(&self, addr: &[u8; 32]) -> Result<[u8; 32], StorageError> {
         let identity = self.identity().ok_or_else(|| {
             StorageError::Crypto("identity not set — pre-attest entries use the *_device methods".to_string())
         })?;
-        Ok(derive_addr_key(&self.app_id, addr, &identity, &self.secret))
+        Ok(match self.domain_key() {
+            Some(dk) => derive_domain_addr_key(&self.app_id, &dk, addr, &self.secret),
+            None => derive_addr_key(&self.app_id, addr, &identity, &self.secret),
+        })
+    }
+
+    /// Open an identity-scope value: under the domain key when one is set, and otherwise, as well as while [`convert_to_domain_keys`](Self::convert_to_domain_keys) has not yet reached this value, under the v0 key.
+    /// V0 VALUE KEYS, MIGRATION-EXPIRES: 2027-03-01: every vault is re-sealed under its domain key at the first run of a build that sets one (2026-12-01); from that date the v0 fallback is read by nothing and goes, and with it `derive_addr_key`'s part in reads.
+    fn open_identity_value(&self, addr: &[u8; 32], stored: &[u8]) -> Result<Vec<u8>, StorageError> {
+        let identity = self.identity().ok_or_else(|| {
+            StorageError::Crypto("identity not set — pre-attest entries use the *_device methods".to_string())
+        })?;
+        if let Some(dk) = self.domain_key() {
+            if let Ok(plain) = decrypt_bytes(stored, &derive_domain_addr_key(&self.app_id, &dk, addr, &self.secret)) {
+                return Ok(plain);
+            }
+        }
+        decrypt_bytes(stored, &derive_addr_key(&self.app_id, addr, &identity, &self.secret)).map_err(StorageError::Crypto)
     }
 
     /// Per-address AEAD key, DEVICE scope: hash(thing|device) — readable from first launch, before any identity exists. Distinct KDF context keeps the two scopes disjoint even at an identical address.
@@ -1635,6 +1789,33 @@ mod tests {
         assert_eq!(store.read("k").unwrap().as_deref(), Some(&b"updated"[..]));
         store.delete("k").unwrap();
         assert!(store.read("k").unwrap().is_none());
+    }
+
+    /// The domain-key conversion (2026-12-01): a value sealed under the v0 key still opens once the domain key is set (the dated fallback), the pass re-seals it in place at its address, and then only the domain key opens it; the pass is idempotent and a second domain key is refused.
+    #[test]
+    fn domain_key_conversion_reseals_in_place() {
+        isolate();
+        let seed = [0x3Cu8; 32];
+        let secret = [5u8; 32];
+        let store = FlatStorage::new(APP, seed, secret).unwrap();
+        let a = store.entry_addr("row/a");
+        store.write_addr(&a, b"under v0").unwrap();
+        store.write_device("dev/one", b"device scope").unwrap();
+        let dk = derive_domain_key(APP.id, &[0x44; 32], &[0x55; 32]);
+        store.set_domain_key(dk).unwrap();
+        assert_eq!(store.read_addr(&a).unwrap().as_deref(), Some(&b"under v0"[..]));
+        let b = store.entry_addr("row/b");
+        store.write_addr(&b, b"under v1").unwrap();
+        let stored_b = store.read_stored(&b).unwrap().unwrap();
+        assert!(decrypt_bytes(&stored_b, &derive_domain_addr_key(APP.id, &dk, &b, &secret)).is_ok());
+        assert_eq!(store.convert_to_domain_keys().unwrap(), Converted { resealed: 1, already: 1, device: 1, unopened: 0 });
+        let stored_a = store.read_stored(&a).unwrap().unwrap();
+        assert!(decrypt_bytes(&stored_a, &derive_addr_key(APP.id, &a, &seed, &secret)).is_err());
+        assert!(decrypt_bytes(&stored_a, &derive_domain_addr_key(APP.id, &dk, &a, &secret)).is_ok());
+        assert_eq!(store.read_addr(&a).unwrap().as_deref(), Some(&b"under v0"[..]));
+        assert_eq!(store.read_device("dev/one").unwrap().as_deref(), Some(&b"device scope"[..]));
+        assert_eq!(store.convert_to_domain_keys().unwrap(), Converted { resealed: 0, already: 2, device: 1, unopened: 0 });
+        assert!(store.set_domain_key([1; 32]).is_err());
     }
 
     /// The batch API: mixed puts+deletes land in order thru one librarian post, read back correctly (thru the cache AND cold from disk), and entry_addr matches the string-key derivation so batched string ops hit the same rows as write/read.

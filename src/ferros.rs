@@ -196,6 +196,13 @@ pub(crate) fn librarian(store: KernelStore, rx: Receiver<VaultOp>) {
                 }
                 let _ = reply.send(r);
             }
+            VaultOp::Transform { addr, f, reply } => {
+                let r = store.get(&addr).and_then(|current| match f(current) {
+                    Some(stored) => store.put(&addr, &stored),
+                    None => Ok(()),
+                });
+                let _ = reply.send(r);
+            }
             VaultOp::Keys { reply } => {
                 let _ = reply.send(store.keys());
             }
