@@ -754,7 +754,8 @@ impl FlatStorage {
         let identity = self.identity().ok_or_else(|| StorageError::Crypto("domain-key conversion: identity not set".to_string()))?;
         let priors = Arc::new(self.prior_domain_keys());
         let counts = Arc::new(Mutex::new(Converted::default()));
-        const WINDOW: usize = 1 << 6;
+        // Eight a window: the librarian commits each window as one batch and answers reads between windows, and a window of sixty-four attachment-sized values held the first Ready screen of a converting desktop behind its commits for two and a half minutes (2026-12-02).
+        const WINDOW: usize = 1 << 3;
         let addrs = self.live_addrs()?;
         for window in addrs.chunks(WINDOW) {
             let mut waits = Vec::with_capacity(window.len());
