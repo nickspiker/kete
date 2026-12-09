@@ -2,7 +2,7 @@
 //!
 //! *kete* (te reo Māori): a woven basket — the opaque bag you put things into.
 //!
-//! The shared storage adapter for the passless app stack. Each app opens a dual-ring manifestus vault and reads/writes values by logical string key; kete optionally encrypts each value with a per-key ChaCha20-Poly1305 key and addresses it by a per-key derived 32-byte handle. Callers (photon's `contacts.rs`, idiosync's archive, ...) only ever see logical keys and plaintext. The vault is scoped by a 32-byte `secret`: pass `tohu::device::device_secret()` to bind it to this machine, or a portable secret to make a vault that travels.
+//! The shared storage adapter for the passless app stack. Each app opens a dual-ring manifestus vault and reads/writes values by logical string key; kete optionally encrypts each value with a per-key XChaCha20-Poly1305 key and addresses it by a per-key derived 32-byte handle. Callers (photon's `contacts.rs`, idiosync's archive, ...) only ever see logical keys and plaintext. The vault is scoped by a 32-byte `secret`: pass `tohu::device::device_secret()` to bind it to this machine, or a portable secret to make a vault that travels.
 //!
 //! Extracted from photon's `src/storage/{flat,mod}.rs`. The only behavioural change is parameterization: `App { id, dir }` replaces photon's baked-in `"photon"` / `"Photon"` constants. With `App { id: "photon", dir: "Photon" }` the KDF contexts (`photon.storage.encryption.v0` / `.entry.v0`) and the `tohu::vault_path_name("photon", …)` filename are reproduced exactly, so existing photon vaults remain readable.
 //!
@@ -84,7 +84,7 @@ impl std::error::Error for StorageError {}
 
 /// Encrypt with XChaCha20-Poly1305 + a fresh 24-byte random nonce. Output layout is `[nonce: 24B] || [ciphertext + 16B auth tag]`. One call site for the whole stack so a future change (algorithm bump, AAD scheme) lands in one place.
 ///
-/// The 192-bit nonce (2026-08-18 migration from ChaCha20-Poly1305's 96-bit) removes the birthday bound on random nonces entirely: a fleet may seal unbounded values under one key with no collision concern. [`decrypt_bytes`] still reads the legacy 12-byte-nonce format, so vaults upgrade lazily on each value's next write.
+/// The 192-bit nonce (2026-08-18 migration from ChaCha20-Poly1305's 96-bit) removes the birthday bound on random nonces entirely: a fleet may seal unbounded values under one key with no collision concern. [`decrypt_bytes`] no longer reads the legacy 12-byte-nonce format (its reader was dropped 2026-10-17).
 pub fn encrypt_bytes(plaintext: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let mut nonce_bytes = [0u8; 24];
@@ -532,7 +532,7 @@ fn apply_growing(
 
 // ============================================================================ FlatStorage ================================================================
 
-/// All of an app's vault I/O goes thru this struct. Initialized once with the app namespace + handle + secret; the dual-ring vault is opened (or formatted) during construction. Callers see only logical keys; vault internals + per-key encryption are managed below.
+/// All of an app's vault I/O goes thru this struct. Initialized once with the app namespace + vault seed + secret; the dual-ring vault is opened (or formatted) during construction. Callers see only logical keys; vault internals + per-key encryption are managed below.
 /// The engine itself lives on the librarian thread (see [`librarian`]); this struct holds the mailbox. The Mutex around the Sender exists only because std's Sender is !Sync — it guards a sub-microsecond `send`, never IO.
 pub struct FlatStorage {
     /// `App::id` — feeds `vault_path_name` and the per-key KDF context strings.
@@ -555,7 +555,7 @@ pub struct FlatStorage {
     healed_at_open: bool,
     /// Values LOST by the repair fallback: the strict open (or its walk, stepped by the librarian after a lazy open) refused (torn/reused block behind a committed pointer) and `open_repairing` pruned that many dangling pointers to boot at all; counted when the walk meets it, which may be after the open returned. 0 = nothing lost (clean open, or repair found only stale no-data pointers). Callers surface this to the user — a silent prune is how "storage degraded" turns into a mystery.
     repaired_lost_values: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// Whether values are encrypted (per-key ChaCha20-Poly1305) before storage. False = plaintext: the vault still gives integrity + durability (manifestus BLAKE3-seals every block), values are just stored as-is and stay inspectable on disk (e.g. `vsfinfo` on a VSF value). The caller's choice — a plaintext vault is not leaked-file-safe.
+    /// Whether values are encrypted (per-key XChaCha20-Poly1305) before storage. False = plaintext: the vault still gives integrity + durability (manifestus BLAKE3-seals every block), values are just stored as-is and stay inspectable on disk (e.g. `vsfinfo` on a VSF value). The caller's choice — a plaintext vault is not leaked-file-safe.
     encrypt: bool,
     /// Set once by [`retire`](Self::retire): every later call errs here instead of reaching a librarian or a ring that is gone.
     retired: std::sync::atomic::AtomicBool,
@@ -633,7 +633,7 @@ impl FlatStorage {
 }
 
 impl FlatStorage {
-    /// Open an encrypted vault (per-key ChaCha20-Poly1305), keyed on `secret`. `secret` is mixed into both the filename and every value's key, so the same `(app, seed, secret)` reproduces the same vault and decryption anywhere. Pass `tohu::device::device_secret()` to lock the vault to this machine; pass a portable secret (passphrase-derived, identity key) for a vault you can move to or open on another machine.
+    /// Open an encrypted vault (per-key XChaCha20-Poly1305), keyed on `secret`. `secret` is mixed into both the filename and every value's key, so the same `(app, seed, secret)` reproduces the same vault and decryption anywhere. Pass `tohu::device::device_secret()` to lock the vault to this machine; pass a portable secret (passphrase-derived, identity key) for a vault you can move to or open on another machine.
     pub fn new(app: App, vault_seed: [u8; 32], secret: [u8; 32]) -> Result<Self, StorageError> {
         let filename = tohu::vault_path_name(app.id, &vault_seed, &secret);
         Self::open(app, filename, Some(vault_seed), secret, true)
@@ -1126,7 +1126,7 @@ impl FlatStorage {
         self.delete_addr(&self.derive_entry_key(key))
     }
 
-    /// Write data at a caller-supplied 32-byte vault **address**. For callers who already hold the address as bytes (an identity seed, a conversation id) — no text-encoding round-trip. Encrypts with the per-address ChaCha20-Poly1305 key; durable on return (a spine generation references the new state on at least one verified mirror). The address is the AEAD key input, so a value written here reads back identically whether reached via this method or via [`write`](Self::write) with a string that hashes to the same address.
+    /// Write data at a caller-supplied 32-byte vault **address**. For callers who already hold the address as bytes (an identity seed, a conversation id) — no text-encoding round-trip. Encrypts with the per-address XChaCha20-Poly1305 key; durable on return (a spine generation references the new state on at least one verified mirror). The address is the AEAD key input, so a value written here reads back identically whether reached via this method or via [`write`](Self::write) with a string that hashes to the same address.
     /// Encrypt runs HERE on the caller's thread — the librarian only does vault IO, so a big value's AEAD work never delays anyone else's op.
     pub fn write_addr(&self, addr: &[u8; 32], data: &[u8]) -> Result<(), StorageError> {
         let stored = if self.encrypt {
