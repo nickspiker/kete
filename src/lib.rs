@@ -17,7 +17,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
 };
 #[cfg(not(target_os = "ferros"))]
-use manifestus::{FileDev, Mirror, Vault, HOST_RING_LOG2, verified_replicate};
+use manifestus::{FileDev, Mirror, Vault, HOST_RING_LOG2};
 use rand::RngCore;
 
 #[cfg(target_os = "ferros")]
@@ -862,11 +862,11 @@ impl FlatStorage {
 
         // Converge divergent mirrors (stale restore, missed writes, fresh second file) BEFORE composing them — block-level, verified, idempotent.
         // The heal is best-effort by definition: its live walk is strict, so a torn block behind a committed pointer aborts it — and that same tear is exactly what the repair-open below survives. A replicate failure must never block boot (field 2026-08-25: it front-ran the open and made the whole vault unbootable).
-        let healed = match verified_replicate(&mut a, &mut b, HOST_RING_LOG2) {
+        let (healed, sides) = match manifestus::verified_replicate_reporting(&mut a, &mut b, HOST_RING_LOG2) {
             Ok(h) => h,
             Err(e) => {
                 log::warn!("kete: mirror replicate failed ({e}) — skipping the heal, the open path decides");
-                manifestus::Replicated::default()
+                (manifestus::Replicated::default(), None)
             }
         };
         let healed_at_open = healed != manifestus::Replicated::default();
@@ -877,6 +877,22 @@ impl FlatStorage {
                 healed.spine_copied,
                 healed.tract_copied
             );
+            // Which copy was behind, and by how much: the generation is the count of commits, so the gap is how many the loser missed, and `none` is a copy holding no vault at all (a new or emptied file).
+            if let Some(s) = sides {
+                let said = |g: Option<u64>| g.map_or("none".to_string(), |g| g.to_string());
+                let (winner, loser) = if s.a_into_b { ("first", "second") } else { ("second", "first") };
+                log::info!(
+                    "kete: the {} copy was copied over the {} — first copy: generation {}, {} blocks, direct I/O {}; second copy: generation {}, {} blocks, direct I/O {}",
+                    winner,
+                    loser,
+                    said(s.gen_a),
+                    s.blocks_a,
+                    a.direct(),
+                    said(s.gen_b),
+                    s.blocks_b,
+                    b.direct()
+                );
+            }
         }
 
         // Strict open first, LAZY (2026-10-25): the head is read here and the index walk that finds what is live is stepped on the librarian between requests (see `librarian`), so the open costs the same at any size — the walk read one leaf per entry, 1.3 s at eight thousand on a desktop SSD, before the app's first read. Its refusals (a torn or reused block behind a committed pointer — a kill mid-flush, a fence-era relocation gone bad) now come from the walk, and the librarian meets them with the repair open; one met here takes it at once. Field 2026-08-25: the Mac's device vault died "seal verification failed" on every boot for half an hour when ONE dangling pointer would have pruned. The repair path commits the pruned index, so the cost is exactly the already-lost values, counted and surfaced — never the vault.
