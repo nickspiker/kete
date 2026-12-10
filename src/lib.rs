@@ -670,6 +670,17 @@ impl FlatStorage {
 
     /// Open the ONE device vault — exists from FIRST LAUNCH, named from the device secret alone (tohu::device_vault_path_name), no identity required. Device-scope entries (`*_device` methods) work immediately; identity-scope entries unlock via [`set_identity`](Self::set_identity) at attest. Same process-wide shared-engine registry as [`open_shared`](Self::open_shared).
     pub fn open_device_shared(app: App, device_secret: [u8; 32]) -> Result<Arc<Self>, StorageError> {
+        Self::open_device_shared_as(app, device_secret, true)
+    }
+
+    /// The ONE device vault with its values stored as they are, no per-value seal of kete's: for a host whose own vault already seals this app's entries apart from every other's (ferros: each kist's domain is sealed by the vault process under a key the kernel derives for that kist, VAULT-OUT.md), where a second seal buys nothing and its key has to come from somewhere.
+    /// The same registry as [`open_device_shared`](Self::open_device_shared), so a process still holds one engine; a process must open its device vault one way only, since the first open decides what every later caller is handed.
+    /// Never on a host where the vault is a file anyone who reads the disk can read.
+    pub fn open_device_shared_unsealed(app: App, device_secret: [u8; 32]) -> Result<Arc<Self>, StorageError> {
+        Self::open_device_shared_as(app, device_secret, false)
+    }
+
+    fn open_device_shared_as(app: App, device_secret: [u8; 32], encrypt: bool) -> Result<Arc<Self>, StorageError> {
         let filename = tohu::device_vault_path_name(app.id, &device_secret);
         let mut reg = OPEN_DEVICE_VAULTS
             .lock()
@@ -680,7 +691,7 @@ impl FlatStorage {
                 return Ok(live);
             }
         }
-        let vault = Arc::new(Self::open(app, filename.clone(), None, device_secret, true)?);
+        let vault = Arc::new(Self::open(app, filename.clone(), None, device_secret, encrypt)?);
         reg.push((filename, Arc::downgrade(&vault)));
         Ok(vault)
     }
