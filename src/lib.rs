@@ -146,6 +146,8 @@ pub fn decrypt_bytes(blob: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
 
 /// One message to the librarian — the vault-owner thread. Every op carries its own reply channel; mutations reply after the write is durable, so the sync wrappers below preserve durable-on-return exactly.
 enum VaultOp {
+    /// The edge an app that held the walk ([`hold_walks`]) lets it go: its opening reads are done.
+    Walk,
     Get {
         addr: [u8; 32],
         reply: std::sync::mpsc::Sender<Result<Option<Vec<u8>>, String>>,
@@ -280,6 +282,16 @@ impl Reopen {
     }
 }
 
+/// Whether a vault opened from here on holds its walk until [`FlatStorage::walk`].
+static WALKS_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An app that knows when its opening reads end says so before it opens a vault, and calls [`FlatStorage::walk`] at that edge.
+/// WHY (2026-12-27, a 2 GiB vault on a SATA SSD): the walk stepped whenever the mailbox was empty, and a launch that reads one value after another leaves it empty between each pair, so every read waited out a step: 45 turns of requests cost 147 ms of their own and four seconds of waiting.
+/// A write that arrives before the edge still finishes the walk first, a step at a time with the reads served between.
+pub fn hold_walks() {
+    WALKS_HELD.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// The librarian: the ONE thread that owns the manifestus engine — no mutex exists, so a blocked reader is structurally impossible rather than a per-call-site discipline.
 /// The old shape (engine under a Mutex, every thread calling in) meant an innocent read queued behind whichever persist worker held the lock thru a whole encrypted table write — the 2026-08-15 field lag (400-1794ms UI stalls on a per-tick avatar probe).
 /// Reads go first: before each mutation the mailbox is drained and every queued Get is answered, so a read waits for at most the ONE write already on the platter, never a queue of them. Writes can theoretically starve under a sustained read flood, but read floods are boot-shaped and brief while writes coalesce upstream — the trade is deliberate.
@@ -296,16 +308,28 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
     }
     let mut pending: std::collections::VecDeque<VaultOp> = std::collections::VecDeque::new();
     let walk_started = std::time::Instant::now();
+    // Whether the walk may step while the mailbox is empty: at once unless the app held it ([`hold_walks`]) to say when its opening reads are done.
+    let mut walk_free = !WALKS_HELD.load(std::sync::atomic::Ordering::Acquire);
+    // What the walk and the reads beside it cost each other, said once when the walk ends: steps, their time and the longest; turns of the mailbox served meanwhile, their time and the longest.
+    let mut walk_cost = (0u32, std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let mut served_cost = (0u32, std::time::Duration::ZERO, std::time::Duration::ZERO);
+    // What a busy stretch was made of, said when the mailbox next runs dry after a second or more of work: reads, keys read in batches, key listings, commits, reclaim, each a count and its time.
+    let mut busy = [(0u64, std::time::Duration::ZERO); 5];
+    let busy_since = std::cell::Cell::new(std::time::Instant::now());
     loop {
         // Idle: a step of the walk while it is unfinished, else block for one op. Busy: drain whatever queued while the last op ran.
         if pending.is_empty() {
-            if !vault!().settled() {
+            if walk_free && !vault!().settled() {
                 match rx.try_recv() {
                     Ok(op) => pending.push_back(op),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        match reopen.step(&mut slot) {
-                            Ok(true) => log::info!("kete: vault walk finished {} ms after the open", walk_started.elapsed().as_millis()),
+                        let t_step = std::time::Instant::now();
+                        let stepped = reopen.step(&mut slot);
+                        let d = t_step.elapsed();
+                        walk_cost = (walk_cost.0 + 1, walk_cost.1 + d, if d > walk_cost.2 { d } else { walk_cost.2 });
+                        match stepped {
+                            Ok(true) => log::info!("kete: vault walk finished {} ms after the open: {} step(s) in {} ms (the longest {} ms), beside {} turn(s) of requests in {} ms (the longest {} ms)", walk_started.elapsed().as_millis(), walk_cost.0, walk_cost.1.as_millis(), walk_cost.2.as_millis(), served_cost.0, served_cost.1.as_millis(), served_cost.2.as_millis()),
                             Ok(false) => {}
                             // Left unsettled: the next write tries again and carries the error to its caller.
                             Err(e) => {
@@ -320,9 +344,18 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
                     }
                 }
             } else {
+                let worked: std::time::Duration = busy.iter().map(|b| b.1).sum();
+                if worked.as_millis() >= 1 << 10 {
+                    let ms = |i: usize| busy[i].1.as_millis();
+                    log::info!("kete: {} ms of vault work in the last {} ms: {} read(s) {} ms, {} key(s) in batches {} ms, {} key listing(s) {} ms, {} commit(s) {} ms, reclaim after {} of them {} ms", worked.as_millis(), busy_since.get().elapsed().as_millis(), busy[0].0, ms(0), busy[1].0, ms(1), busy[2].0, ms(2), busy[3].0, ms(3), busy[4].0, ms(4));
+                    busy = [(0u64, std::time::Duration::ZERO); 5];
+                }
                 match rx.recv() {
                     Ok(op) => pending.push_back(op),
                     Err(_) => return,
+                }
+                if busy.iter().all(|b| b.0 == 0) {
+                    busy_since.set(std::time::Instant::now());
                 }
             }
         }
@@ -332,24 +365,38 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
         // Answer every queued read (their mutual order preserved), then GATHER every queued mutation into one ordered batch and land it under (usually) one commit. GROUP COMMIT, SAFE FORM (2026-09-02; the 2026-08-21 revert's homework got done in manifestus): the reverted 1944ebe starved the rollback fence because a batch's appends piled up before ONE commit and the fence only slides on commit — manifestus's put ladder now commits MID-LADDER on Fenced (that IS how the fence rises, vault.rs put_no_commit), so a batch degrades toward commit-per-write under fence pressure and never past it. The batch is drained-and-committed within this cycle, never held open across cycles. The flush is size-independent (~900ms on busy BTRFS, 53 bytes = 22KB), so N ops under one commit turn N flushes into one — the 2026-09-02 field day measured 2-5s PER 322-byte put with every vault caller serialized behind it.
         let mut batch: Vec<([u8; 32], Option<Vec<u8>>)> = Vec::new();
         let mut replies: Vec<std::sync::mpsc::Sender<Result<(), String>>> = Vec::new();
+        let t_served = std::time::Instant::now();
+        let unsettled = !vault!().settled();
+        // A write on an unsettled vault waits for the whole walk, and until 2026-12-27 every read that arrived meanwhile waited with it (seconds, on a vault of gigabytes).
+        // Now the walk goes a step at a time here too, and what arrived during a step is served before the next: a read waits one step, and sees the gathered writes as it always did.
+        loop {
         while let Some(op) = pending.pop_front() {
             match op {
+                VaultOp::Walk => walk_free = true,
                 VaultOp::Get { addr, reply } => {
                     // A read queued behind a mutation to the same address answers with that mutation's value (the newest gathered so far), so it is as fresh as every write posted before it without waiting for the commit; the read cache's fill rule relies on this (LIB-16, 2026-11-03).
+                    let t = std::time::Instant::now();
                     let answer = match batch.iter().rev().find(|(a, _)| *a == addr) {
                         Some((_, pending)) => Ok(pending.clone()),
                         None => vault!().get(&addr).map_err(|e| e.to_string()),
                     };
+                    busy[0] = (busy[0].0 + 1, busy[0].1 + t.elapsed());
                     let _ = reply.send(answer);
                 }
                 VaultOp::GetMany { addrs, reply } => {
-                    let _ = reply.send(get_many(vault!(), &batch, &addrs));
+                    let t = std::time::Instant::now();
+                    let got = get_many(vault!(), &batch, &addrs);
+                    busy[1] = (busy[1].0 + addrs.len() as u64, busy[1].1 + t.elapsed());
+                    let _ = reply.send(got);
                 }
                 VaultOp::Degraded { reply } => {
                     let _ = reply.send(vault!().degraded());
                 }
                 VaultOp::Keys { reply } => {
-                    let _ = reply.send(vault!().live_keys().map_err(|e| e.to_string()));
+                    let t = std::time::Instant::now();
+                    let keys = vault!().live_keys().map_err(|e| e.to_string());
+                    busy[2] = (busy[2].0 + 1, busy[2].1 + t.elapsed());
+                    let _ = reply.send(keys);
                 }
                 VaultOp::Stats { reply } => {
                     // The live set's numbers are the walk's: finish it (best-effort; an unsettled vault reports what it knows).
@@ -391,11 +438,33 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
                 }
             }
         }
+        if batch.is_empty() || vault!().settled() {
+            break;
+        }
+        // A refusal ends the stepping: the settle below meets the same one and carries it to the batch's callers.
+        let t_step = std::time::Instant::now();
+        let stepped = reopen.step(&mut slot);
+        let d = t_step.elapsed();
+        walk_cost = (walk_cost.0 + 1, walk_cost.1 + d, if d > walk_cost.2 { d } else { walk_cost.2 });
+        match stepped {
+            Ok(true) => log::info!("kete: vault walk finished {} ms after the open, ahead of a write: {} step(s) in {} ms (the longest {} ms)", walk_started.elapsed().as_millis(), walk_cost.0, walk_cost.1.as_millis(), walk_cost.2.as_millis()),
+            Ok(false) => {}
+            Err(_) => break,
+        }
+        while let Ok(op) = rx.try_recv() {
+            pending.push_back(op);
+        }
+        }
+        if unsettled {
+            let d = t_served.elapsed();
+            served_cost = (served_cost.0 + 1, served_cost.1 + d, if d > served_cost.2 { d } else { served_cost.2 });
+        }
         if !batch.is_empty() {
             let t = std::time::Instant::now();
             let ops = batch.len();
             let bytes: usize = batch.iter().map(|(_, v)| v.as_ref().map_or(0, |b| b.len())).sum();
             let r = reopen.settle(&mut slot).and_then(|()| apply_growing(vault!(), &batch));
+            busy[3] = (busy[3].0 + 1, busy[3].1 + t.elapsed());
             let ms = t.elapsed().as_millis();
             if ms > 200 {
                 log::warn!(
@@ -410,7 +479,9 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
                 let _ = reply.send(r.clone());
             }
             // The batch's callers are answered; reclaim belongs here, between batches, not inside the next caller's commit.
+            let t = std::time::Instant::now();
             reclaim_while_idle(vault!(), &rx, &mut pending);
+            busy[4] = (busy[4].0 + 1, busy[4].1 + t.elapsed());
         }
     }
 }
@@ -581,6 +652,12 @@ impl FlatStorage {
         reply_rx
             .recv()
             .map_err(|_| StorageError::Vault("vault thread gone".to_string()))
+    }
+
+    /// The edge the app's opening reads are done: a walk held by [`hold_walks`] goes from here, between requests. A vault whose walk was never held, or is done, hears nothing new.
+    pub fn walk(&self) {
+        // A retired vault or a gone librarian has no walk left to free.
+        let _ = self.send_op(VaultOp::Walk);
     }
 
     /// Hand one op to the librarian; a retired vault refuses here, before any mailbox.
@@ -2041,6 +2118,36 @@ mod tests {
         assert!(stale.delete_device("binding").is_err());
         assert!(stale.set_identity([0x92u8; 32]).is_ok(), "set_identity itself is unchanged; the engine behind it still refuses every op");
         assert!(stale.read("contacts").is_err());
+        discard_device_vault(APP, &dev).unwrap();
+    }
+
+    /// A held walk: the reopened vault reads at once with its walk not begun, a write finishes the walk a step at a time and lands, and the edge after is heard without harm.
+    /// The hold is the process's, so every vault another test opens after this one is held too: its writes finish the walk the same way, which is the path under test.
+    #[test]
+    fn a_held_walk_serves_reads_and_a_write_finishes_it() {
+        isolate();
+        let dev = [0xA7u8; 32];
+        let v = FlatStorage::open_device_shared(APP, dev).unwrap();
+        v.set_identity([0xA8u8; 32]).unwrap();
+        v.write("contacts", b"alice").unwrap();
+        v.write_device("binding", b"bound").unwrap();
+        drop(v);
+        hold_walks();
+        let v = FlatStorage::open_device_shared(APP, dev).unwrap();
+        v.set_identity([0xA8u8; 32]).unwrap();
+        assert_eq!(v.read("contacts").unwrap().as_deref(), Some(&b"alice"[..]));
+        assert_eq!(v.read_device("binding").unwrap().as_deref(), Some(&b"bound"[..]));
+        v.write("contacts", b"bob").unwrap();
+        assert_eq!(v.read("contacts").unwrap().as_deref(), Some(&b"bob"[..]));
+        v.walk();
+        v.write("state", b"after the edge").unwrap();
+        assert_eq!(v.read("state").unwrap().as_deref(), Some(&b"after the edge"[..]));
+        drop(v);
+        let v = FlatStorage::open_device_shared(APP, dev).unwrap();
+        v.set_identity([0xA8u8; 32]).unwrap();
+        v.walk();
+        assert_eq!(v.read("contacts").unwrap().as_deref(), Some(&b"bob"[..]));
+        v.retire();
         discard_device_vault(APP, &dev).unwrap();
     }
 

@@ -211,6 +211,8 @@ pub(crate) fn librarian(store: KernelStore, rx: Receiver<VaultOp>) {
             }
             // No engine physique to report: the reply sender drops and the caller sees the vault thread decline.
             VaultOp::Stats { .. } => {}
+            // The kernel keeps this vault and there is no walk here to free.
+            VaultOp::Walk => {}
         }
     }
 }
