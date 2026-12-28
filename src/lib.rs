@@ -1930,6 +1930,8 @@ mod tests {
         // Reopen (lazily): the walk refuses (Seal) where it meets the tear — at the latest before the first write lands — the fallback prunes and reopens, and the vault WORKS: fresh writes land, surviving keys read.
         let v = FlatStorage::new(APP, identity, secret).unwrap();
         v.write("post-repair", b"alive").unwrap();
+        // A put can land before the walk now (manifestus `puts_early`), so the write no longer proves the walk has met the tear: the vault's numbers are the walk's, and asking for them finishes it.
+        v.vault_stats().unwrap();
         assert!(v.repaired_lost_values() >= 1, "the torn live block must have cost at least one pruned pointer");
         assert!(v.degraded(), "a repair-open with losses reports degraded");
         assert_eq!(v.read("post-repair").unwrap(), Some(b"alive".to_vec()));
