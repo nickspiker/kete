@@ -297,7 +297,7 @@ static WALKS_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// An app that knows when its opening reads end says so before it opens a vault, and calls [`FlatStorage::walk`] at that edge: until then the walk does not begin, and those reads wait for nothing.
 /// Measured beside the short step below (photon, 2026-12-27): a launch's reads took 0.3 s with the walk held, 1.9 s with it stepping short beside them, and five seconds with whole steps.
-/// A write that arrives before the edge still finishes the walk first, a step at a time with the reads served between.
+/// A put that arrives before the edge lands without the walk where the engine allows it (manifestus `Vault::puts_early`); a removal, or a put on a vault whose head does not say its held runs, still finishes the walk first, a step at a time with the reads served between.
 /// A walk whose index the host already holds in RAM is not held: its steps cost less than the reads beside them, and it steps while the mailbox is empty ([`librarian`], `fast`).
 pub fn hold_walks() {
     WALKS_HELD.store(true, std::sync::atomic::Ordering::Release);
@@ -502,6 +502,10 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
         if batch.is_empty() || vault!().settled() {
             break;
         }
+        // PUTS BEFORE THE WALK (manifestus 88dcdc5, `Vault::puts_early`; the owner, 2026-12-28): a batch of puts alone appends into the clean space the head's entry records and commits at once, so it does not stand here for the walk. A batch with a removal in it needs the live set and waits as before.
+        if vault!().puts_early() && batch.iter().all(|(_, v)| v.is_some()) {
+            break;
+        }
         // A WAITING WRITE'S WALK TAKES WHOLE STEPS: its caller stands still until the walk ends (Photon's draws, on the thread that wrote), and the reads that keep arriving beside it are a loader's pages, which can wait a step each; taking the short step for them stretched 4.8 s of walk to 7.7 s of standing still (2026-12-27).
         pressed = false;
         // A refusal ends the stepping: the settle below meets the same one and carries it to the batch's callers.
@@ -524,7 +528,9 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
             let t = std::time::Instant::now();
             let ops = batch.len();
             let bytes: usize = batch.iter().map(|(_, v)| v.as_ref().map_or(0, |b| b.len())).sum();
-            let r = reopen.settle(&mut slot).and_then(|()| apply_growing(vault!(), &batch));
+            // Puts alone on a vault that takes them before its walk go as they are; anything else finishes the walk first, and a refusal there is the reopen's to answer.
+            let early = vault!().puts_early() && batch.iter().all(|(_, v)| v.is_some());
+            let r = if early { apply_growing(vault!(), &batch) } else { reopen.settle(&mut slot).and_then(|()| apply_growing(vault!(), &batch)) };
             busy[3] = (busy[3].0 + 1, busy[3].1 + t.elapsed());
             let ms = t.elapsed().as_millis();
             if ms > 200 {
@@ -540,9 +546,12 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
                 let _ = reply.send(r.clone());
             }
             // The batch's callers are answered; reclaim belongs here, between batches, not inside the next caller's commit.
-            let t = std::time::Instant::now();
-            reclaim_while_idle(vault!(), &rx, &mut pending);
-            busy[4] = (busy[4].0 + 1, busy[4].1 + t.elapsed());
+            // Reclaim reads the live set, so on a vault whose walk is still going it would finish the whole walk here, behind an early put that was let thru to avoid exactly that: it waits for a batch after the walk.
+            if vault!().settled() {
+                let t = std::time::Instant::now();
+                reclaim_while_idle(vault!(), &rx, &mut pending);
+                busy[4] = (busy[4].0 + 1, busy[4].1 + t.elapsed());
+            }
         }
     }
 }
@@ -2182,10 +2191,11 @@ mod tests {
         discard_device_vault(APP, &dev).unwrap();
     }
 
-    /// A held walk: the reopened vault reads at once with its walk not begun, a write finishes the walk a step at a time and lands, and the edge after is heard without harm.
-    /// The hold is the process's, so every vault another test opens after this one is held too: its writes finish the walk the same way, which is the path under test.
+    /// A held walk: the reopened vault reads at once with its walk not begun, a put lands before the walk (manifestus `puts_early`) and is read back, and the edge after is heard without harm.
+    /// The put made before the walk is still there at the next open, and a put made before that open's walk lands beside it.
+    /// The hold is the process's, so every vault another test opens after this one is held too: its puts go before the walk the same way, which is the path under test.
     #[test]
-    fn a_held_walk_serves_reads_and_a_write_finishes_it() {
+    fn a_held_walk_serves_reads_and_takes_puts_before_it() {
         isolate();
         let dev = [0xA7u8; 32];
         let v = FlatStorage::open_device_shared(APP, dev).unwrap();
@@ -2206,8 +2216,13 @@ mod tests {
         drop(v);
         let v = FlatStorage::open_device_shared(APP, dev).unwrap();
         v.set_identity([0xA8u8; 32]).unwrap();
+        v.write("early", b"before this open's walk").unwrap();
+        assert_eq!(v.read("early").unwrap().as_deref(), Some(&b"before this open's walk"[..]));
         v.walk();
         assert_eq!(v.read("contacts").unwrap().as_deref(), Some(&b"bob"[..]));
+        assert_eq!(v.read("state").unwrap().as_deref(), Some(&b"after the edge"[..]));
+        v.write("late", b"after it").unwrap();
+        assert_eq!(v.read("early").unwrap().as_deref(), Some(&b"before this open's walk"[..]));
         v.retire();
         discard_device_vault(APP, &dev).unwrap();
     }
