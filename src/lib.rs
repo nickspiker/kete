@@ -18,6 +18,16 @@ use chacha20poly1305::{
 };
 #[cfg(not(target_os = "ferros"))]
 use manifestus::{FileDev, Mirror, Vault, HOST_RING_LOG2};
+
+/// The most blocks of a host vault's tree its engine keeps in memory: 64 MiB, which holds the whole tree of a vault of gigabytes (photon's 2 GiB vault, 2026-12-27: about 12,800 blocks), so a get after the walk reads no index block from the media.
+/// It fills as blocks are read and never before, so a small vault keeps a small cache.
+#[cfg(not(target_os = "ferros"))]
+const HOST_CACHE_BLOCKS: usize = 1 << 14;
+
+/// Whether a host vault's open walks its index by the host's page cache where the host holds it (manifestus host.rs, "The warm descriptor"): a third of a second in place of four on Photon's 2 GiB vault, and no write lands until the walk ends.
+/// THE PRICE, the owner's to weigh: every block is still checked against the hash its parent names, but a walk that read from RAM has not read the media, so a fault in the media's copy of the index is met at the next cold open and not at this one. False restores the walk that reads every block from the media.
+#[cfg(not(target_os = "ferros"))]
+const HOST_WARM_WALK: bool = true;
 use rand::RngCore;
 
 #[cfg(target_os = "ferros")]
@@ -215,7 +225,7 @@ impl Reopen {
         log::warn!("kete: vault open refused ({refusal}) — retrying with the pruning repair open");
         let a = FileDev::create(&self.paths[0], self.blocks)?;
         let b = FileDev::create(&self.paths[1], self.blocks)?;
-        let (v, report) = Vault::open_repairing(Mirror::new(a, b).with_events(Box::new(LogSink)), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly)?;
+        let (v, report) = Vault::open_repairing(Mirror::new(a, b).with_events(Box::new(LogSink)).with_cache_blocks(HOST_CACHE_BLOCKS).with_warm_walk(HOST_WARM_WALK), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly)?;
         self.lost.fetch_add(report.dangling.len(), std::sync::atomic::Ordering::Relaxed);
         log::warn!(
             "kete: repair open succeeded — {} stale pointer(s) unlinked, {} dangling pointer(s) pruned (those values are LOST)",
@@ -243,14 +253,14 @@ impl Reopen {
     fn lazy(&self) -> Result<Vault<FileDev, FileDev>, StorageError> {
         let a = FileDev::create(&self.paths[0], self.blocks)?;
         let b = FileDev::create(&self.paths[1], self.blocks)?;
-        Ok(Vault::open_lazy(Mirror::new(a, b).with_events(Box::new(LogSink)), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly)?)
+        Ok(Vault::open_lazy(Mirror::new(a, b).with_events(Box::new(LogSink)).with_cache_blocks(HOST_CACHE_BLOCKS).with_warm_walk(HOST_WARM_WALK), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly)?)
     }
 
     /// One step of the vault's walk over the librarian's slot; a refusal the repair walk can survive closes the engine and reopens with the repair open in its place. True once settled.
     /// The refusing engine is dropped BEFORE the repair open: its files hold the ring's cross-process lock (manifestus LIB-07), and the repair open takes that same lock, so an engine still alive read as "held by another process" (kete's own torn-block test, 2026-11-03).
-    fn step(&self, slot: &mut Option<Vault<FileDev, FileDev>>) -> Result<bool, String> {
+    fn step(&self, slot: &mut Option<Vault<FileDev, FileDev>>, most: usize) -> Result<bool, String> {
         let vault = slot.as_mut().expect("the librarian's vault is in its slot");
-        match vault.settle_step() {
+        match vault.settle_step_of(most) {
             Ok(done) => Ok(done),
             Err(e @ (manifestus::Error::Seal | manifestus::Error::Corrupt(_))) => {
                 drop(slot.take());
@@ -274,7 +284,7 @@ impl Reopen {
     fn settle(&self, slot: &mut Option<Vault<FileDev, FileDev>>) -> Result<(), String> {
         let t = std::time::Instant::now();
         let was = slot.as_ref().expect("the librarian's vault is in its slot").settled();
-        while !self.step(slot)? {}
+        while !self.step(slot, manifestus::hamt::WALK_STEP)? {}
         if !was {
             log::info!("kete: vault walk finished in {} ms, ahead of a write", t.elapsed().as_millis());
         }
@@ -285,12 +295,18 @@ impl Reopen {
 /// Whether a vault opened from here on holds its walk until [`FlatStorage::walk`].
 static WALKS_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// An app that knows when its opening reads end says so before it opens a vault, and calls [`FlatStorage::walk`] at that edge.
-/// WHY (2026-12-27, a 2 GiB vault on a SATA SSD): the walk stepped whenever the mailbox was empty, and a launch that reads one value after another leaves it empty between each pair, so every read waited out a step: 45 turns of requests cost 147 ms of their own and four seconds of waiting.
+/// An app that knows when its opening reads end says so before it opens a vault, and calls [`FlatStorage::walk`] at that edge: until then the walk does not begin, and those reads wait for nothing.
+/// Measured beside the short step below (photon, 2026-12-27): a launch's reads took 0.3 s with the walk held, 1.9 s with it stepping short beside them, and five seconds with whole steps.
 /// A write that arrives before the edge still finishes the walk first, a step at a time with the reads served between.
+/// A walk whose index the host already holds in RAM is not held: its steps cost less than the reads beside them, and it steps while the mailbox is empty ([`librarian`], `fast`).
 pub fn hold_walks() {
     WALKS_HELD.store(true, std::sync::atomic::Ordering::Release);
 }
+
+/// The walk's short step, in index blocks: what a read arriving mid-step waits for while reads keep coming ([`librarian`]).
+/// WHY (2026-12-27, a 2 GiB vault on a SATA SSD): the walk stepped a quarter of a thousand blocks whenever the mailbox was empty, and a launch that reads one value after another leaves it empty between each pair, so every read waited out a whole step: 45 turns of requests cost 147 ms of their own and four seconds of waiting.
+#[cfg(not(target_os = "ferros"))]
+const WALK_SHORT: usize = 1 << 4;
 
 /// The librarian: the ONE thread that owns the manifestus engine — no mutex exists, so a blocked reader is structurally impossible rather than a per-call-site discipline.
 /// The old shape (engine under a Mutex, every thread calling in) meant an innocent read queued behind whichever persist worker held the lock thru a whole encrypted table write — the 2026-08-15 field lag (400-1794ms UI stalls on a per-tick avatar probe).
@@ -308,6 +324,8 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
     }
     let mut pending: std::collections::VecDeque<VaultOp> = std::collections::VecDeque::new();
     let walk_started = std::time::Instant::now();
+    // Whether a request arrived since the walk's last step: while they keep arriving the walk takes short steps ([`WALK_SHORT`]), so each waits a few blocks' reads, and with the mailbox quiet it takes whole ones.
+    let mut pressed = false;
     // Whether the walk may step while the mailbox is empty: at once unless the app held it ([`hold_walks`]) to say when its opening reads are done.
     let mut walk_free = !WALKS_HELD.load(std::sync::atomic::Ordering::Acquire);
     // What the walk and the reads beside it cost each other, said once when the walk ends: steps, their time and the longest; turns of the mailbox served meanwhile, their time and the longest.
@@ -316,18 +334,52 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
     // What a busy stretch was made of, said when the mailbox next runs dry after a second or more of work: reads, keys read in batches, key listings, commits, reclaim, each a count and its time.
     let mut busy = [(0u64, std::time::Duration::ZERO); 5];
     let busy_since = std::cell::Cell::new(std::time::Instant::now());
+    // THE WALK KNOWS WHERE ITS INDEX IS (2026-12-27): `fast` says the last step cost under 64 microseconds for each block it asked for, which only an index the host already holds in RAM does (manifestus host.rs, "The warm descriptor": microseconds a block there, a tenth to a third of a millisecond from the media).
+    // A fast walk takes whole steps always, steps under a hold while the mailbox is empty, and once free takes its share between turns of requests (`walk_share`, below): a step costs a request less than the request costs itself, and the walk ends a fraction of a second after the open instead of after everything else (a write waits for the walk's end, and Photon's first write of a launch waited seconds for it).
+    // A walk reading the media keeps the rules it had: held until the app's edge, short steps while requests keep arriving, whole steps while the mailbox is quiet.
+    // It starts fast, so a held walk takes the step or two that find out which it is.
+    let mut fast = true;
+    macro_rules! walk_step {
+        () => {{
+            let asked = if fast || !pressed { manifestus::hamt::WALK_STEP } else { WALK_SHORT };
+            let t_step = std::time::Instant::now();
+            let stepped = reopen.step(&mut slot, asked);
+            pressed = false;
+            let d = t_step.elapsed();
+            walk_cost = (walk_cost.0 + 1, walk_cost.1 + d, if d > walk_cost.2 { d } else { walk_cost.2 });
+            fast = d.as_micros() < (asked as u128) << 6;
+            stepped
+        }};
+    }
+    // A FAST walk's share once it is free or a write waits for it: steps one after another for as long as the turn of requests before them took, and never less than sixteen milliseconds, then the next turn.
+    // One step a turn was not a share: Photon's row loader asks a page at a time, a tenth of a second each, and 0.66 s of walk took four seconds to end behind it with the first write of the launch waiting (2026-12-27).
+    // A walk that is not fast takes its one step, as before.
+    let mut served_last = std::time::Duration::ZERO;
+    macro_rules! walk_share {
+        () => {{
+            let t_share = std::time::Instant::now();
+            // The floor is the walk's pace, not a guard: a turn of microseconds would give the walk one step, and a walk of a hundred steps a hundred turns.
+            let share = if served_last.as_millis() > 1 << 4 { served_last } else { std::time::Duration::from_millis(1 << 4) };
+            loop {
+                let stepped = walk_step!();
+                if !matches!(stepped, Ok(false)) || !fast || t_share.elapsed() >= share {
+                    break stepped;
+                }
+            }
+        }};
+    }
     loop {
         // Idle: a step of the walk while it is unfinished, else block for one op. Busy: drain whatever queued while the last op ran.
         if pending.is_empty() {
-            if walk_free && !vault!().settled() {
+            if (walk_free || fast) && !vault!().settled() {
                 match rx.try_recv() {
-                    Ok(op) => pending.push_back(op),
+                    Ok(op) => {
+                        pressed = true;
+                        pending.push_back(op)
+                    }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        let t_step = std::time::Instant::now();
-                        let stepped = reopen.step(&mut slot);
-                        let d = t_step.elapsed();
-                        walk_cost = (walk_cost.0 + 1, walk_cost.1 + d, if d > walk_cost.2 { d } else { walk_cost.2 });
+                        let stepped = walk_step!();
                         match stepped {
                             Ok(true) => log::info!("kete: vault walk finished {} ms after the open: {} step(s) in {} ms (the longest {} ms), beside {} turn(s) of requests in {} ms (the longest {} ms)", walk_started.elapsed().as_millis(), walk_cost.0, walk_cost.1.as_millis(), walk_cost.2.as_millis(), served_cost.0, served_cost.1.as_millis(), served_cost.2.as_millis()),
                             Ok(false) => {}
@@ -360,7 +412,14 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
             }
         }
         while let Ok(op) = rx.try_recv() {
+            pressed = true;
             pending.push_back(op);
+        }
+        // A fast walk's share ahead of this turn of requests once the app's edge has passed (`walk_share`, above); held, it steps only while the mailbox is empty. A refusal is left for the next write to meet and carry.
+        if fast && walk_free && !vault!().settled() {
+            if let Ok(true) = walk_share!() {
+                log::info!("kete: vault walk finished {} ms after the open, between requests: {} step(s) in {} ms (the longest {} ms)", walk_started.elapsed().as_millis(), walk_cost.0, walk_cost.1.as_millis(), walk_cost.2.as_millis());
+            }
         }
         // Answer every queued read (their mutual order preserved), then GATHER every queued mutation into one ordered batch and land it under (usually) one commit. GROUP COMMIT, SAFE FORM (2026-09-02; the 2026-08-21 revert's homework got done in manifestus): the reverted 1944ebe starved the rollback fence because a batch's appends piled up before ONE commit and the fence only slides on commit — manifestus's put ladder now commits MID-LADDER on Fenced (that IS how the fence rises, vault.rs put_no_commit), so a batch degrades toward commit-per-write under fence pressure and never past it. The batch is drained-and-committed within this cycle, never held open across cycles. The flush is size-independent (~900ms on busy BTRFS, 53 bytes = 22KB), so N ops under one commit turn N flushes into one — the 2026-09-02 field day measured 2-5s PER 322-byte put with every vault caller serialized behind it.
         let mut batch: Vec<([u8; 32], Option<Vec<u8>>)> = Vec::new();
@@ -370,6 +429,7 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
         // A write on an unsettled vault waits for the whole walk, and until 2026-12-27 every read that arrived meanwhile waited with it (seconds, on a vault of gigabytes).
         // Now the walk goes a step at a time here too, and what arrived during a step is served before the next: a read waits one step, and sees the gathered writes as it always did.
         loop {
+        let t_turn = std::time::Instant::now();
         while let Some(op) = pending.pop_front() {
             match op {
                 VaultOp::Walk => walk_free = true,
@@ -438,20 +498,21 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
                 }
             }
         }
+        served_last = t_turn.elapsed();
         if batch.is_empty() || vault!().settled() {
             break;
         }
+        // A WAITING WRITE'S WALK TAKES WHOLE STEPS: its caller stands still until the walk ends (Photon's draws, on the thread that wrote), and the reads that keep arriving beside it are a loader's pages, which can wait a step each; taking the short step for them stretched 4.8 s of walk to 7.7 s of standing still (2026-12-27).
+        pressed = false;
         // A refusal ends the stepping: the settle below meets the same one and carries it to the batch's callers.
-        let t_step = std::time::Instant::now();
-        let stepped = reopen.step(&mut slot);
-        let d = t_step.elapsed();
-        walk_cost = (walk_cost.0 + 1, walk_cost.1 + d, if d > walk_cost.2 { d } else { walk_cost.2 });
+        let stepped = walk_share!();
         match stepped {
             Ok(true) => log::info!("kete: vault walk finished {} ms after the open, ahead of a write: {} step(s) in {} ms (the longest {} ms)", walk_started.elapsed().as_millis(), walk_cost.0, walk_cost.1.as_millis(), walk_cost.2.as_millis()),
             Ok(false) => {}
             Err(_) => break,
         }
         while let Ok(op) = rx.try_recv() {
+            pressed = true;
             pending.push_back(op);
         }
         }
@@ -987,7 +1048,7 @@ impl FlatStorage {
         let lost = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let reopen = Reopen { paths: paths.clone(), blocks, lost: lost.clone() };
         // UnlinkOnly (see manifestus::DeletePolicy): kete's host profile runs on files over CoW filesystems and vendor-FTL flash — delete is space reclamation, the boot-gated vault key is the security boundary. The ZeroIsErase arm belongs to a future kete-on-owned-NAND profile (ferros on hardware we command), which must choose it consciously at ITS open site.
-        let vault = match Vault::open_lazy(Mirror::new(a, b).with_events(Box::new(LogSink)), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly) {
+        let vault = match Vault::open_lazy(Mirror::new(a, b).with_events(Box::new(LogSink)).with_cache_blocks(HOST_CACHE_BLOCKS).with_warm_walk(HOST_WARM_WALK), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly) {
             Ok(v) => v,
             Err(e @ (manifestus::Error::Seal | manifestus::Error::Corrupt(_))) => reopen.repair(&e)?,
             Err(e) => return Err(e.into()),
