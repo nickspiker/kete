@@ -24,10 +24,6 @@ use manifestus::{FileDev, Mirror, Vault, HOST_RING_LOG2};
 #[cfg(not(target_os = "ferros"))]
 const HOST_CACHE_BLOCKS: usize = 1 << 14;
 
-/// Whether a host vault's open walks its index by the host's page cache where the host holds it (manifestus host.rs, "The warm descriptor"): a third of a second in place of four on Photon's 2 GiB vault, and no write lands until the walk ends.
-/// THE PRICE, the owner's to weigh: every block is still checked against the hash its parent names, but a walk that read from RAM has not read the media, so a fault in the media's copy of the index is met at the next cold open and not at this one. False restores the walk that reads every block from the media.
-#[cfg(not(target_os = "ferros"))]
-const HOST_WARM_WALK: bool = true;
 use rand::RngCore;
 
 #[cfg(target_os = "ferros")]
@@ -225,7 +221,7 @@ impl Reopen {
         log::warn!("kete: vault open refused ({refusal}) — retrying with the pruning repair open");
         let a = FileDev::create(&self.paths[0], self.blocks)?;
         let b = FileDev::create(&self.paths[1], self.blocks)?;
-        let (v, report) = Vault::open_repairing(Mirror::new(a, b).with_events(Box::new(LogSink)).with_cache_blocks(HOST_CACHE_BLOCKS).with_warm_walk(HOST_WARM_WALK), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly)?;
+        let (v, report) = Vault::open_repairing(Mirror::new(a, b).with_events(Box::new(LogSink)).with_cache_blocks(HOST_CACHE_BLOCKS), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly)?;
         self.lost.fetch_add(report.dangling.len(), std::sync::atomic::Ordering::Relaxed);
         log::warn!(
             "kete: repair open succeeded — {} stale pointer(s) unlinked, {} dangling pointer(s) pruned (those values are LOST)",
@@ -253,7 +249,7 @@ impl Reopen {
     fn lazy(&self) -> Result<Vault<FileDev, FileDev>, StorageError> {
         let a = FileDev::create(&self.paths[0], self.blocks)?;
         let b = FileDev::create(&self.paths[1], self.blocks)?;
-        Ok(Vault::open_lazy(Mirror::new(a, b).with_events(Box::new(LogSink)).with_cache_blocks(HOST_CACHE_BLOCKS).with_warm_walk(HOST_WARM_WALK), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly)?)
+        Ok(Vault::open_lazy(Mirror::new(a, b).with_events(Box::new(LogSink)).with_cache_blocks(HOST_CACHE_BLOCKS), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly)?)
     }
 
     /// One step of the vault's walk over the librarian's slot; a refusal the repair walk can survive closes the engine and reopens with the repair open in its place. True once settled.
@@ -337,6 +333,7 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
     // THE WALK KNOWS WHERE ITS INDEX IS (2026-12-27): `fast` says the last step cost under 64 microseconds for each block it asked for, which only an index the host already holds in RAM does (manifestus host.rs, "The warm descriptor": microseconds a block there, a tenth to a third of a millisecond from the media).
     // A fast walk takes whole steps always, steps under a hold while the mailbox is empty, and once free takes its share between turns of requests (`walk_share`, below): a step costs a request less than the request costs itself, and the walk ends a fraction of a second after the open instead of after everything else (a write waits for the walk's end, and Photon's first write of a launch waited seconds for it).
     // A walk reading the media keeps the rules it had: held until the app's edge, short steps while requests keep arriving, whole steps while the mailbox is quiet.
+    // The warm walk itself is gone (the owner, 2026-12-28: a put no longer waits for the walk, manifestus `puts_early`, and a walk that read from RAM had not read the media, which is the walk's one job as a check): every host walk reads the media now, so `fast` holds only on a device that answers a block in that time.
     // It starts fast, so a held walk takes the step or two that find out which it is.
     let mut fast = true;
     macro_rules! walk_step {
@@ -1057,7 +1054,7 @@ impl FlatStorage {
         let lost = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let reopen = Reopen { paths: paths.clone(), blocks, lost: lost.clone() };
         // UnlinkOnly (see manifestus::DeletePolicy): kete's host profile runs on files over CoW filesystems and vendor-FTL flash — delete is space reclamation, the boot-gated vault key is the security boundary. The ZeroIsErase arm belongs to a future kete-on-owned-NAND profile (ferros on hardware we command), which must choose it consciously at ITS open site.
-        let vault = match Vault::open_lazy(Mirror::new(a, b).with_events(Box::new(LogSink)).with_cache_blocks(HOST_CACHE_BLOCKS).with_warm_walk(HOST_WARM_WALK), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly) {
+        let vault = match Vault::open_lazy(Mirror::new(a, b).with_events(Box::new(LogSink)).with_cache_blocks(HOST_CACHE_BLOCKS), HOST_RING_LOG2, eagle_now(), manifestus::DeletePolicy::UnlinkOnly) {
             Ok(v) => v,
             Err(e @ (manifestus::Error::Seal | manifestus::Error::Corrupt(_))) => reopen.repair(&e)?,
             Err(e) => return Err(e.into()),
