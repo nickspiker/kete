@@ -329,6 +329,8 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
     let mut served_cost = (0u32, std::time::Duration::ZERO, std::time::Duration::ZERO);
     // What a busy stretch was made of, said when the mailbox next runs dry after a second or more of work: reads, keys read in batches, key listings, commits, reclaim, each a count and its time.
     let mut busy = [(0u64, std::time::Duration::ZERO); 5];
+    // The blocks the batches' commits appended since the last line below (the plow's advance across each): what a tract fills by, measured where it is spent.
+    let mut appended = 0u64;
     let busy_since = std::cell::Cell::new(std::time::Instant::now());
     // THE WALK KNOWS WHERE ITS INDEX IS (2026-12-27): `fast` says the last step cost under 64 microseconds for each block it asked for, which only an index the host already holds in RAM does (manifestus host.rs, "The warm descriptor": microseconds a block there, a tenth to a third of a millisecond from the media).
     // A fast walk takes whole steps always, steps under a hold while the mailbox is empty, and once free takes its share between turns of requests (`walk_share`, below): a step costs a request less than the request costs itself, and the walk ends a fraction of a second after the open instead of after everything else (a write waits for the walk's end, and Photon's first write of a launch waited seconds for it).
@@ -396,8 +398,9 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
                 let worked: std::time::Duration = busy.iter().map(|b| b.1).sum();
                 if worked.as_millis() >= 1 << 10 {
                     let ms = |i: usize| busy[i].1.as_millis();
-                    log::info!("kete: {} ms of vault work in the last {} ms: {} read(s) {} ms, {} key(s) in batches {} ms, {} key listing(s) {} ms, {} commit(s) {} ms, reclaim after {} of them {} ms", worked.as_millis(), busy_since.get().elapsed().as_millis(), busy[0].0, ms(0), busy[1].0, ms(1), busy[2].0, ms(2), busy[3].0, ms(3), busy[4].0, ms(4));
+                    log::info!("kete: {} ms of vault work in the last {} ms: {} read(s) {} ms, {} key(s) in batches {} ms, {} key listing(s) {} ms, {} commit(s) {} ms appending {} block(s), reclaim after {} of them {} ms", worked.as_millis(), busy_since.get().elapsed().as_millis(), busy[0].0, ms(0), busy[1].0, ms(1), busy[2].0, ms(2), busy[3].0, ms(3), appended, busy[4].0, ms(4));
                     busy = [(0u64, std::time::Duration::ZERO); 5];
+                    appended = 0;
                 }
                 match rx.recv() {
                     Ok(op) => pending.push_back(op),
@@ -527,16 +530,24 @@ fn librarian(vault: Vault<FileDev, FileDev>, rx: std::sync::mpsc::Receiver<Vault
             let bytes: usize = batch.iter().map(|(_, v)| v.as_ref().map_or(0, |b| b.len())).sum();
             // Puts alone on a vault that takes them before its walk go as they are; anything else finishes the walk first, and a refusal there is the reopen's to answer.
             let early = vault!().puts_early() && batch.iter().all(|(_, v)| v.is_some());
-            let r = if early { apply_growing(vault!(), &batch) } else { reopen.settle(&mut slot).and_then(|()| apply_growing(vault!(), &batch)) };
+            let plow_was = vault!().engine_stats().plow;
+            // An early batch that fails goes again the ordinary way: where the failure was a torn block met by the walk it finished on the way (no room, a residence to tend), the settle meets the same refusal and the repair reopen answers it in this call, not in the next write's. A put already landed is skipped (the engine's rule), and a failure that is the device's comes back the same from the second try.
+            let r = match early.then(|| apply_growing(vault!(), &batch)) {
+                Some(Ok(())) => Ok(()),
+                Some(Err(_)) | None => reopen.settle(&mut slot).and_then(|()| apply_growing(vault!(), &batch)),
+            };
             busy[3] = (busy[3].0 + 1, busy[3].1 + t.elapsed());
             let ms = t.elapsed().as_millis();
+            // The plow only ever advances (manifestus tract.rs: monotone totals since genesis), so the difference is the blocks this batch's commits took, a grow's or a reap's moves among them.
+            let blocks = vault!().engine_stats().plow - plow_was;
+            appended += blocks;
             if ms > 200 {
                 log::warn!(
-                    "kete: SLOW commit — {} op(s), {} bytes in {}ms (every vault caller blocked behind it)",
-                    ops, bytes, ms
+                    "kete: SLOW commit — {} op(s), {} bytes, {} block(s) appended in {}ms (every vault caller blocked behind it)",
+                    ops, bytes, blocks, ms
                 );
             } else if ops > 1 {
-                log::info!("kete: group commit — {} op(s), {} bytes in {}ms", ops, bytes, ms);
+                log::info!("kete: group commit — {} op(s), {} bytes, {} block(s) appended in {}ms", ops, bytes, blocks, ms);
             }
             // One shared verdict: the batch is one commit, so its ops share one fate. A per-op verdict would be a lie — a mid-ladder heartbeat may have landed a prefix early, but "early" is still durable, and an error means the caller must treat its op as unwritten either way.
             for reply in replies {
